@@ -85,5 +85,8 @@
   },
   "0.2.167": {
     "en": "Fix \"Timed out waiting for X2 TCP callback\" when the hub IP is entered with leading zeros (e.g. 192.168.000.083) — the IP is now normalized"
+  },
+  "0.2.168": {
+    "en": "Fix duplicate WiFi devices: never create a hub device from a partial or refreshing catalog (restore now needs two matching refreshes), block creates during catalog refresh, de-duplicate saved WiFi device entries, and stop the refresh flag from sticking after a failed refresh"
   }
 }

@@ -603,31 +603,42 @@ class SofaBatonClient {
     // bytes, corrupting the app's catalog/RF exchange. Catalog stays as-is until app disconnects.
     if (this._appSocket) return;
     this._catalogRefreshInProgress = true;
-    this.activities.clear();
-    this.devices.clear();
-    this.commands.clear();
-    this.commandsByDevice.clear();
-    this._commandPageStream.clear();
-    this._rawCommandDump.clear();
+    try {
+      this.activities.clear();
+      this.devices.clear();
+      this.commands.clear();
+      this.commandsByDevice.clear();
+      this._commandPageStream.clear();
+      this._rawCommandDump.clear();
 
-    await this.request(OP.REQ_ACTIVITIES, Buffer.alloc(0), 2000);
-    await this.request(OP.REQ_DEVICES, Buffer.alloc(0), 2000);
+      await this.request(OP.REQ_ACTIVITIES, Buffer.alloc(0), 2000);
+      await this.request(OP.REQ_DEVICES, Buffer.alloc(0), 2000);
 
-    for (const id of this.devices.keys()) {
-      this.pendingCommandDeviceId = id;
-      this._commandPageStream.set(id, Buffer.alloc(0));
-      await this.request(OP.REQ_COMMANDS, Buffer.from([id & 0xff, 0xff]), 2500);
+      for (const id of this.devices.keys()) {
+        this.pendingCommandDeviceId = id;
+        this._commandPageStream.set(id, Buffer.alloc(0));
+        await this.request(OP.REQ_COMMANDS, Buffer.from([id & 0xff, 0xff]), 2500);
+      }
+
+      this.pendingCommandDeviceId = null;
+      await new Promise(r => setTimeout(r, 1500));
+      this._finalizeCommands();
+    } finally {
+      this.pendingCommandDeviceId = null;
+      this._catalogRefreshInProgress = false;
     }
-
-    this.pendingCommandDeviceId = null;
-    await new Promise(r => setTimeout(r, 1500));
-    this._finalizeCommands();
-
-    this._catalogRefreshInProgress = false;
     this.homey.log(
       `CATALOG: activities=${this.activities.size} devices=${this.devices.size} commands=${this.commands.size}`
     );
     return true;
+  }
+
+  // The catalog is empty/partial while a refresh runs; creating anything from it makes duplicates.
+  async waitCatalogIdle(timeoutMs = 30000) {
+    const t0 = Date.now();
+    while (this._catalogRefreshInProgress && Date.now() - t0 < timeoutMs)
+      await new Promise(r => setTimeout(r, 200));
+    if (this._catalogRefreshInProgress) throw new Error('Hub catalog is still refreshing — try again in a moment');
   }
 
   async sendCommand(entityId, commandId) {
@@ -788,6 +799,7 @@ class SofaBatonClient {
     if (!this.socket || !this.connected) throw new Error('SofaBaton X2 not connected');
     if (!this.bannerMac) throw new Error('Hub MAC not yet received — wait for catalog ready');
     if (this._appSocket) throw new Error('SofaBaton app is connected — close it before creating WiFi devices');
+    await this.waitCatalogIdle();
 
     const codeType = 0x1C; // wifi_ip (HTTP callbacks)
     const cmds     = commandNames.slice(0, 10);
@@ -2613,16 +2625,39 @@ class SofaBatonDevice extends Homey.Device {
       });
   }
 
+  // Collapse entries sharing a (trimmed, case-insensitive) name; the last wins but keeps any known hubId.
+  _dedupeWifiConfigs(cfgs) {
+    const map = new Map();
+    for (const c of (Array.isArray(cfgs) ? cfgs : [])) {
+      if (!c || typeof c.name !== 'string') continue;
+      const key = c.name.trim().toLowerCase();
+      const prev = map.get(key);
+      map.set(key, prev && c.hubId == null && prev.hubId != null ? Object.assign({}, c, { hubId: prev.hubId }) : c);
+    }
+    return [...map.values()];
+  }
+
+  _saveWifiConfigs(cfgs) {
+    return this.setStoreValue('wifi_configs', this._dedupeWifiConfigs(cfgs));
+  }
+
   async _restoreWifiDevices() {
+    if (this._restoreRunning) return;
+    this._restoreRunning = true;
+    try { await this._restoreWifiDevicesInner(); } finally { this._restoreRunning = false; }
+  }
+
+  async _restoreWifiDevicesInner() {
     let configs = this.getStoreValue('wifi_configs');
     if (!Array.isArray(configs) || configs.length === 0) return;
+    try { await this.sofaBaton.waitCatalogIdle(); } catch (e) { this._dlog(`RESTORE: skipped — ${e.message}`); return; }
     // Deduplicate wifi_configs by name (keep last, which has the most recent hubId).
     const dedupMap = new Map();
     for (const c of configs) dedupMap.set(c.name.toLowerCase(), c);
     if (dedupMap.size < configs.length) {
       configs = [...dedupMap.values()];
       this.homey.log(`WIFI: Deduplicated wifi_configs from ${dedupMap.size + (configs.length - dedupMap.size)} → ${configs.length} entries`);
-      await this.setStoreValue('wifi_configs', configs).catch(() => {});
+      await this._saveWifiConfigs(configs).catch(() => {});
     }
     if (!this.sofaBaton._wifiDeviceCommands) this.sofaBaton._wifiDeviceCommands = new Map();
     if (!this.sofaBaton._wifiCommandsByName) this.sofaBaton._wifiCommandsByName = new Map();
@@ -2646,17 +2681,22 @@ class SofaBatonDevice extends Homey.Device {
         if (cfg.hubId !== existing.id) { updatedCfgs[ci] = Object.assign({}, cfg, { hubId: existing.id }); cfgsChanged = true; }
         continue;
       }
-      // Do a fresh catalog refresh before creating — guards against stale devicesByName
-      // from a race between connect and a concurrent refreshCatalog call.
-      this._dlog(`RESTORE: "${cfg.name}" not in initial catalog — refreshing before create`);
-      try { await this.sofaBaton.refreshCatalog(); } catch (_) {}
-      // Re-check after refresh
-      const refreshedByName = new Map();
-      for (const d of this.sofaBaton.devices.values()) {
-        if (!refreshedByName.has(d.name.toLowerCase())) refreshedByName.set(d.name.toLowerCase(), d);
+      // Only treat the device as missing if two consecutive full refreshes return the same
+      // non-empty device list without it. A partial or empty catalog must never trigger a create.
+      this._dlog(`RESTORE: "${cfg.name}" not in initial catalog — confirming with fresh refreshes before create`);
+      let postRefresh = null, prevKey = null, stable = false;
+      for (let attempt = 0; attempt < 3 && !postRefresh && !stable; attempt++) {
+        try { await this.sofaBaton.refreshCatalog(); } catch (_) { prevKey = null; continue; }
+        const refreshedByName = new Map();
+        for (const d of this.sofaBaton.devices.values()) {
+          if (!refreshedByName.has(d.name.toLowerCase())) refreshedByName.set(d.name.toLowerCase(), d);
+        }
+        postRefresh = (cfg.hubId ? this.sofaBaton.devices.get(cfg.hubId) : null)
+                   || refreshedByName.get(cfg.name.toLowerCase()) || null;
+        const key = [...this.sofaBaton.devices.keys()].sort((a, b) => a - b).join(',');
+        stable = key !== '' && key === prevKey;
+        prevKey = key;
       }
-      const postRefresh = (cfg.hubId ? this.sofaBaton.devices.get(cfg.hubId) : null)
-                       || refreshedByName.get(cfg.name.toLowerCase());
       if (postRefresh) {
         const localCmds = new Map();
         cfg.commands.forEach((label, i) => localCmds.set(i, { id: i, label }));
@@ -2664,6 +2704,10 @@ class SofaBatonDevice extends Homey.Device {
         this.sofaBaton._wifiCommandsByName.set(cfg.name.toLowerCase(), { deviceId: postRefresh.id, cmds: localCmds });
         this._dlog(`RESTORE: found "${cfg.name}" after refresh, id=${postRefresh.id} — skipping create`);
         if (cfg.hubId !== postRefresh.id) { updatedCfgs[ci] = Object.assign({}, cfg, { hubId: postRefresh.id }); cfgsChanged = true; }
+        continue;
+      }
+      if (!stable) {
+        this._dlog(`RESTORE: catalog unstable/incomplete — NOT creating "${cfg.name}" (will retry on next connect)`);
         continue;
       }
       this._dlog(`RESTORE: auto-restoring "${cfg.name}" (${cfg.transport || 'http'})`);
@@ -2674,10 +2718,9 @@ class SofaBatonDevice extends Homey.Device {
         this._dlog(`RESTORE: re-created "${cfg.name}" new id=${result.deviceId}`);
       } catch (e) {
         this._dlog(`RESTORE ERROR: "${cfg.name}": ${e.message}`);
-        this._dlog(`RESTORE ERROR: "${cfg.name}": ${e.message}`);
       }
     }
-    if (cfgsChanged) await this.setStoreValue('wifi_configs', updatedCfgs).catch(() => {});
+    if (cfgsChanged) await this._saveWifiConfigs(updatedCfgs).catch(() => {});
   }
 
 
@@ -3296,9 +3339,8 @@ class SofaBatonDevice extends Homey.Device {
           }
           // Remove from Homey's local store
           const cfgs = this.getStoreValue('wifi_configs') || [];
-          const idx2 = cfgs.findIndex(c => c.name.toLowerCase() === devName.toLowerCase());
-          if (idx2 !== -1) cfgs.splice(idx2, 1);
-          await this.setStoreValue('wifi_configs', cfgs);
+          const remaining = cfgs.filter(c => c.name.trim().toLowerCase() !== devName.trim().toLowerCase());
+          await this._saveWifiConfigs(remaining);
           if (this.sofaBaton?._wifiCommandsByName) this.sofaBaton._wifiCommandsByName.delete(devName.toLowerCase());
           if (hubDev && this.sofaBaton?._wifiDeviceCommands) this.sofaBaton._wifiDeviceCommands.delete(hubDev.id);
           sendJson(res, { ok: true, hubDeleted: !!hubDev });
@@ -3320,7 +3362,7 @@ class SofaBatonDevice extends Homey.Device {
             const idx = cfgs.findIndex(c => Number(c.hubId) === hubId);
             if (idx !== -1) {
               cfgs.splice(idx, 1);
-              await this.setStoreValue('wifi_configs', cfgs);
+              await this._saveWifiConfigs(cfgs);
               this.sofaBaton._wifiCommandsByName?.delete(hubDev.name.toLowerCase());
             }
           }
@@ -3349,7 +3391,7 @@ class SofaBatonDevice extends Homey.Device {
             );
             const updatedCmds = [...existingCmds, ...newCommands];
             cfg.commands = updatedCmds;
-            await this.setStoreValue('wifi_configs', cfgs);
+            await this._saveWifiConfigs(cfgs);
             // Refresh local WiFi maps so autocomplete and trigger matching pick up new commands
             await this._restoreWifiDevices();
             sendJson(res, { ok: true, commands: updatedCmds });
@@ -3369,7 +3411,7 @@ class SofaBatonDevice extends Homey.Device {
             const idx2 = cfgs.findIndex(c => c.name.toLowerCase() === name.toLowerCase());
             const reEntry = { name, commands, hubId: result.deviceId };
             if (idx2 !== -1) { cfgs[idx2] = reEntry; } else { cfgs.push(reEntry); }
-            await this.setStoreValue('wifi_configs', cfgs);
+            await this._saveWifiConfigs(cfgs);
             sendJson(res, { ok: true, result });
           } catch(e) { sendJson(res, { ok: false, error: e.message }); }
         });
@@ -3378,7 +3420,7 @@ class SofaBatonDevice extends Homey.Device {
       if (req.method === 'GET' && urlPath === '/manage/data') {
         const connected = this.sofaBaton?.connected ?? false;
         const ready     = connected && !!this.sofaBaton?.bannerMac;
-        const _cfgs = this.getStoreValue('wifi_configs') || [];
+        const _cfgs = this._dedupeWifiConfigs(this.getStoreValue('wifi_configs') || []);
         const _hubByName = new Map();
         if (connected) for (const d of (this.sofaBaton?.devices.values() || [])) _hubByName.set(d.name.toLowerCase(), d);
         const wifiDevices = _cfgs.map(cfg => {
@@ -3460,6 +3502,8 @@ class SofaBatonDevice extends Homey.Device {
             const { name, commands } = JSON.parse(raw);
             const cleanName = String(name || '').trim();
             const cleanCmds = (commands || []).map(c => String(c).trim()).filter(Boolean);
+            if (!this.sofaBaton?.connected) throw new Error('Hub not connected');
+            await this.sofaBaton.waitCatalogIdle();
             // Check if device already exists on hub — if so, just update local records
             const existingDev = [...(this.sofaBaton?.devices.values() || [])].find(
               d => d.name.toLowerCase() === cleanName.toLowerCase()
@@ -3481,7 +3525,7 @@ class SofaBatonDevice extends Homey.Device {
             const entry = { name: result.name, commands: cleanCmds, hubId: result.deviceId };
             if (idx !== -1) cfgs[idx] = entry;
             else cfgs.push(entry);
-            await this.setStoreValue('wifi_configs', cfgs);
+            await this._saveWifiConfigs(cfgs);
             const body = JSON.stringify({ ok: true, result });
             res.writeHead(200, { 'Content-Type': 'application/json', 'Content-Length': String(Buffer.byteLength(body)) });
             res.end(body);
@@ -3526,8 +3570,8 @@ class SofaBatonDevice extends Homey.Device {
                 this.homey.log('WIFI: Auto-registered "' + d.name + '" id=' + d.id);
                 // Persist if not already in wifi_configs by hub name
                 if (!cfgs.find(c => c.name.toLowerCase() === safeName)) {
-                  cfgs.push({ name: d.name, commands: [...localCmds.values()].map(c => c.label) });
-                  await this.setStoreValue('wifi_configs', cfgs);
+                  cfgs.push({ name: d.name, commands: [...localCmds.values()].map(c => c.label), hubId: d.id });
+                  await this._saveWifiConfigs(cfgs);
                   this.homey.log('WIFI: Saved "' + d.name + '" to wifi_configs');
                 }
                 break;
