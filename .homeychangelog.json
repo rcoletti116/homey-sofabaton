@@ -82,5 +82,8 @@
   },
   "0.2.148": {
     "en": "Fix WiFi device buttons missing from Flow trigger dropdown; fix WiFi button presses not firing Flows; fix Hub Device List delete buttons (confirmation, status feedback, correct cleanup of duplicate entries); prevent duplicate hub devices being re-created on reconnect; fix stale activity catalog on startup; gate verbose logging behind the debug logging setting"
+  },
+  "0.2.167": {
+    "en": "Fix \"Timed out waiting for X2 TCP callback\" when the hub IP is entered with leading zeros (e.g. 192.168.000.083) — the IP is now normalized"
   }
 }

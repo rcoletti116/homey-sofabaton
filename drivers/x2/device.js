@@ -284,7 +284,10 @@ class MinimalMqttClient {
 class SofaBatonClient {
   constructor(homey, ip, options = {}) {
     this.homey = homey;
-    this.ip = ip;
+    // Strip leading zeros per octet ("192.168.000.083" → "192.168.0.83"); libc reads them as octal.
+    this.ip = /^\d{1,3}(\.\d{1,3}){3}$/.test(String(ip || '').trim())
+      ? String(ip).trim().split('.').map(Number).join('.')
+      : ip;
     this.socket = null;
     this.server = null;
     this.rx = Buffer.alloc(0);
@@ -3780,7 +3783,8 @@ class SofaBatonDevice extends Homey.Device {
     const changed = keys.some(k => String(newSettings[k] ?? '') !== String(this.getSetting(k) ?? ''));
     if (!changed) return;
     await this.sofaBaton.close();
-    this.sofaBaton.ip = newSettings.ip || this.getSetting('ip');
+    this.sofaBaton.ip = String(newSettings.ip || this.getSetting('ip') || '').trim()
+      .split('.').map(p => (/^\d+$/.test(p) ? String(Number(p)) : p)).join('.');
     this.sofaBaton.options.mqtt = {
       host:     newSettings.mqtt_host,
       port:     newSettings.mqtt_port || 1883,
