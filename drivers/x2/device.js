@@ -447,9 +447,10 @@ class SofaBatonClient {
         setTimeout(() => this.refreshActivities().catch(e => this.homey.error(e.message)), 250);
       return;
     }
-    if (f.opcode === 0xD53B) { this.parseActivityRow(f.payload); return; }
-    if (f.opcode === 0xD50B) { this.parseDeviceRow(f.payload); return; }
+    if (f.opcode === 0xD53B) { this._lastCatalogRxAt = Date.now(); this.parseActivityRow(f.payload); return; }
+    if (f.opcode === 0xD50B) { this._lastCatalogRxAt = Date.now(); this.parseDeviceRow(f.payload); return; }
     if (COMMAND_PAGE_OPCODES.has(f.opcode)) {
+      this._lastCatalogRxAt = Date.now();
       if (this.pendingCommandDeviceId != null)
         this._accumulateCommandPage(f.payload, f.opcode, this.pendingCommandDeviceId);
       return;
@@ -611,13 +612,13 @@ class SofaBatonClient {
       this._commandPageStream.clear();
       this._rawCommandDump.clear();
 
-      await this.request(OP.REQ_ACTIVITIES, Buffer.alloc(0), 2000);
-      await this.request(OP.REQ_DEVICES, Buffer.alloc(0), 2000);
+      await this.requestCatalog(OP.REQ_ACTIVITIES);
+      await this.requestCatalog(OP.REQ_DEVICES);
 
       for (const id of this.devices.keys()) {
         this.pendingCommandDeviceId = id;
         this._commandPageStream.set(id, Buffer.alloc(0));
-        await this.request(OP.REQ_COMMANDS, Buffer.from([id & 0xff, 0xff]), 2500);
+        await this.requestCatalog(OP.REQ_COMMANDS, Buffer.from([id & 0xff, 0xff]), { firstMs: 2500 });
       }
 
       this.pendingCommandDeviceId = null;
@@ -631,6 +632,26 @@ class SofaBatonClient {
       `CATALOG: activities=${this.activities.size} devices=${this.devices.size} commands=${this.commands.size}`
     );
     return true;
+  }
+
+  // Catalog request that ends when the hub stops sending rows (not after a fixed delay), so large
+  // catalogs are not cut off. firstMs = max wait for the first row; quietMs = silence that ends it.
+  async requestCatalog(opcode, payload = Buffer.alloc(0), { firstMs = 2000, quietMs = 800, maxMs = 15000 } = {}) {
+    if (!this.socket || !this.connected) throw new Error('SofaBaton X2 not connected');
+    const run = async () => {
+      this._lastCatalogRxAt = 0;
+      const t0 = Date.now();
+      this.socket.write(frame(opcode, payload));
+      for (;;) {
+        await new Promise(r => setTimeout(r, 100));
+        const now = Date.now();
+        if (now - t0 >= maxMs) break;
+        if (!this._lastCatalogRxAt) { if (now - t0 >= firstMs) break; }
+        else if (now - this._lastCatalogRxAt >= quietMs) break;
+      }
+    };
+    this.requestQueue = this.requestQueue.then(run, run);
+    return this.requestQueue;
   }
 
   // The catalog is empty/partial while a refresh runs; creating anything from it makes duplicates.
