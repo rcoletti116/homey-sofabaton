@@ -2731,15 +2731,9 @@ class SofaBatonDevice extends Homey.Device {
         this._dlog(`RESTORE: catalog unstable/incomplete — NOT creating "${cfg.name}" (will retry on next connect)`);
         continue;
       }
-      this._dlog(`RESTORE: auto-restoring "${cfg.name}" (${cfg.transport || 'http'})`);
-      try {
-        const result = await this.sofaBaton.createWifiDevice(cfg.name, cfg.commands, this._callbackPort, cfg.transport || 'http');
-        updatedCfgs[ci] = Object.assign({}, cfg, { hubId: result.deviceId });
-        cfgsChanged = true;
-        this._dlog(`RESTORE: re-created "${cfg.name}" new id=${result.deviceId}`);
-      } catch (e) {
-        this._dlog(`RESTORE ERROR: "${cfg.name}": ${e.message}`);
-      }
+      // Never create hub devices automatically: a wrong "missing" guess duplicates the device on the
+      // hub and the SofaBaton remote. The Manage page shows "not in hub" with a Fix button instead.
+      this._dlog(`RESTORE: "${cfg.name}" confirmed missing from hub — not auto-creating; use Fix in the Manage page`);
     }
     if (cfgsChanged) await this._saveWifiConfigs(updatedCfgs).catch(() => {});
   }
@@ -3427,6 +3421,10 @@ class SofaBatonDevice extends Homey.Device {
           try {
             const { name, commands } = JSON.parse(body);
             if (!this.sofaBaton?.connected) throw new Error('Hub not connected');
+            await this.sofaBaton.waitCatalogIdle();
+            // Replace, don't add: remove any hub device with this name first so Fix can't duplicate it.
+            const staleDev = [...this.sofaBaton.devices.values()].find(d => d.name.toLowerCase() === String(name).toLowerCase());
+            if (staleDev) await this.sofaBaton.deleteWifiDevice(staleDev.id);
             const cfgs = this.getStoreValue('wifi_configs') || [];
             const result = await this.sofaBaton.createWifiDevice(name, commands, this._callbackPort);
             const idx2 = cfgs.findIndex(c => c.name.toLowerCase() === name.toLowerCase());

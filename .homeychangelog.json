@@ -90,6 +90,6 @@
     "en": "Fix duplicate WiFi devices: never create a hub device from a partial or refreshing catalog (restore now needs two matching refreshes), block creates during catalog refresh, de-duplicate saved WiFi device entries, and stop the refresh flag from sticking after a failed refresh"
   },
   "0.2.169": {
-    "en": "Fix incomplete hub catalogs (missing devices at the end of the list, fluctuating command counts): catalog requests now wait until the hub stops sending rows instead of a fixed delay"
+    "en": "Fix duplicate WiFi devices on hubs with large catalogs: catalog requests now wait until the hub stops sending rows instead of a fixed delay; the app no longer auto-creates missing WiFi devices on reconnect (use Fix in the Manage page); Fix now replaces the existing hub device instead of adding another"
   }
 }
