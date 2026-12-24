@@ -460,11 +460,20 @@ class SofaBatonClient {
     this.options.dlog?.(`UNKNOWN: opcode=0x${f.opcode.toString(16)} payload=${f.payload.subarray(0,16).toString('hex')}`);
   }
 
+  // The hub declares the list length in each row (payload[3]); payload[0] is the 1-based row number.
+  _noteRow(kind, p) {
+    const st = (this._rowState ||= {});
+    const e = (st[kind] ||= { total: null, seen: new Set() });
+    if (p.length >= 4 && p[3] > 0) e.total = p[3];
+    if (p[0] > 0) e.seen.add(p[0]);
+  }
+
   parseActivityRow(p) {
     if (p.length < 8) return;
     const id = p[7];
     const name = bestUtf16Label(p, 32, 128) || `Activity ${id}`;
-    this.activities.set(id, { id, name });
+    this._noteRow('activities', p);
+    (this._stageActivities || this.activities).set(id, { id, name });
     this.options.dlog?.(`ACT_ROW: id=${id} name="${name}"`);
   }
 
@@ -473,7 +482,8 @@ class SofaBatonClient {
     const id = p[7];
     const type = p.length > 8 ? p[8] : undefined;
     const name = bestUtf16Label(p, 32, 128) || `Device ${id}`;
-    this.devices.set(id, { id, name, type });
+    this._noteRow('devices', p);
+    (this._stageDevices || this.devices).set(id, { id, name, type });
     this.options.dlog?.(`DEVICE: id=${id} name="${name}" type=0x${(type||0).toString(16)}`);
   }
 
@@ -592,10 +602,18 @@ class SofaBatonClient {
   async refreshActivities() {
     // Skip while SofaBaton app is proxied — REQ_ACTIVITIES responses would be forwarded
     // to the app as unsolicited bytes, corrupting its in-flight catalog exchange.
-    if (this._appSocket) return [...this.activities.values()];
-    this.activities.clear();
-    await this.request(OP.REQ_ACTIVITIES, Buffer.alloc(0), 700);
-    await new Promise(r => setTimeout(r, 200));
+    if (this._appSocket || this._catalogRefreshInProgress || this._actRefreshBusy) return [...this.activities.values()];
+    this._actRefreshBusy = true;
+    const stage = new Map();
+    this._stageActivities = stage;
+    try {
+      const r = await this.requestCatalog(OP.REQ_ACTIVITIES, Buffer.alloc(0), { kind: 'activities', firstMs: 2000, quietMs: 700 });
+      if (r.complete) this.activities = stage;
+      else this.options.dlog?.(`ACTIVITIES: refresh incomplete (${r.rows}/${r.total ?? '?'}) — keeping previous list`);
+    } finally {
+      this._stageActivities = null;
+      this._actRefreshBusy = false;
+    }
     return [...this.activities.values()];
   }
 
@@ -605,15 +623,35 @@ class SofaBatonClient {
     if (this._appSocket) return;
     this._catalogRefreshInProgress = true;
     try {
-      this.activities.clear();
-      this.devices.clear();
+      for (let i = 0; this._actRefreshBusy && i < 100; i++) await new Promise(r => setTimeout(r, 100));
+      // Rows are collected in staging maps; the live catalog is replaced only by a complete one, so a
+      // short or silent read never looks like "the hub has no devices".
+      const readList = async (kind, opcode, stage) => {
+        let r;
+        for (let attempt = 0; attempt < 2; attempt++) {
+          stage.clear();
+          r = await this.requestCatalog(opcode, Buffer.alloc(0), { kind });
+          if (r.complete) break;
+          this.options.dlog?.(`CATALOG: ${kind} list incomplete (${r.rows}/${r.total ?? '?'} rows)${attempt === 0 ? ' — retrying' : ''}`);
+        }
+        return r;
+      };
+      const stageA = new Map(), stageD = new Map();
+      this._stageActivities = stageA; this._stageDevices = stageD;
+      const rA = await readList('activities', OP.REQ_ACTIVITIES, stageA);
+      const rD = await readList('devices', OP.REQ_DEVICES, stageD);
+      const hadCatalog = this.devices.size > 0 || this.activities.size > 0;
+      if (!(rA.complete && rD.complete) && hadCatalog)
+        throw new Error(`Hub returned an incomplete catalog (activities ${rA.rows}/${rA.total ?? '?'}, devices ${rD.rows}/${rD.total ?? '?'}) — keeping the previous one`);
+      if (!(rA.complete && rD.complete))
+        this.homey.log(`CATALOG: accepting incomplete first catalog (activities ${rA.rows}/${rA.total ?? '?'}, devices ${rD.rows}/${rD.total ?? '?'})`);
+      this.activities = stageA;
+      this.devices = stageD;
+      this._stageActivities = null; this._stageDevices = null;
       this.commands.clear();
       this.commandsByDevice.clear();
       this._commandPageStream.clear();
       this._rawCommandDump.clear();
-
-      await this.requestCatalog(OP.REQ_ACTIVITIES);
-      await this.requestCatalog(OP.REQ_DEVICES);
 
       for (const id of this.devices.keys()) {
         this.pendingCommandDeviceId = id;
@@ -625,6 +663,7 @@ class SofaBatonClient {
       await new Promise(r => setTimeout(r, 1500));
       this._finalizeCommands();
     } finally {
+      this._stageActivities = null; this._stageDevices = null;
       this.pendingCommandDeviceId = null;
       this._catalogRefreshInProgress = false;
     }
@@ -634,21 +673,37 @@ class SofaBatonClient {
     return true;
   }
 
-  // Catalog request that ends when the hub stops sending rows (not after a fixed delay), so large
-  // catalogs are not cut off. firstMs = max wait for the first row; quietMs = silence that ends it.
-  async requestCatalog(opcode, payload = Buffer.alloc(0), { firstMs = 2000, quietMs = 800, maxMs = 15000 } = {}) {
+  // Refresh after a write where the write itself already succeeded; a short catalog must not fail it.
+  async refreshCatalogSoft() {
+    try { await this.refreshCatalog(); }
+    catch (e) { this.homey.log(`CATALOG: refresh after write skipped — ${e.message}`); }
+  }
+
+  // Catalog request that ends when the hub has sent every row it declared (or goes quiet), not after a
+  // fixed delay. The hub can pause for many seconds mid-list, so with a declared total we wait up to
+  // rowGapMs between rows. Returns { complete, rows, total }.
+  async requestCatalog(opcode, payload = Buffer.alloc(0), { kind = null, firstMs = 4000, quietMs = 1500, rowGapMs = 15000, maxMs = 60000 } = {}) {
     if (!this.socket || !this.connected) throw new Error('SofaBaton X2 not connected');
     const run = async () => {
       this._lastCatalogRxAt = 0;
+      if (kind) (this._rowState ||= {})[kind] = { total: null, seen: new Set() };
       const t0 = Date.now();
       this.socket.write(frame(opcode, payload));
       for (;;) {
         await new Promise(r => setTimeout(r, 100));
         const now = Date.now();
         if (now - t0 >= maxMs) break;
-        if (!this._lastCatalogRxAt) { if (now - t0 >= firstMs) break; }
-        else if (now - this._lastCatalogRxAt >= quietMs) break;
+        if (!this._lastCatalogRxAt) { if (now - t0 >= firstMs) break; continue; }
+        const st = kind ? this._rowState[kind] : null;
+        if (st && st.total) {
+          if (st.seen.size >= st.total) break;
+          if (now - this._lastCatalogRxAt >= rowGapMs) break;
+        } else if (now - this._lastCatalogRxAt >= quietMs) break;
       }
+      const st = kind ? this._rowState[kind] : null;
+      const rows = st ? st.seen.size : null;
+      const total = st ? st.total : null;
+      return { rows, total, complete: st ? (total ? rows >= total : rows > 0) : true };
     };
     this.requestQueue = this.requestQueue.then(run, run);
     return this.requestQueue;
@@ -878,7 +933,7 @@ class SofaBatonClient {
     // Proactively insert the new device so it's visible immediately —
     // the hub may not include it in the next REQ_DEVICES response in time.
     this.devices.set(deviceId, { id: deviceId, name: deviceName, type: undefined, rawHex: '' });
-    await this.refreshCatalog();
+    await this.refreshCatalogSoft();
     // Re-add if catalog refresh dropped it (hub timing race).
     if (!this.devices.has(deviceId)) {
       this.devices.set(deviceId, { id: deviceId, name: deviceName, type: undefined, rawHex: '' });
@@ -939,7 +994,7 @@ class SofaBatonClient {
       this.options.dlog?.(`  Publish-finalize skipped: ${e.message}`);
     }
 
-    await this.refreshCatalog();
+    await this.refreshCatalogSoft();
     this.options.dlog?.(`WiFi ADD_CMDS done: id=${id}`);
   }
 
@@ -956,7 +1011,8 @@ class SofaBatonClient {
     // SAVE_COMMIT = 0x0064 — same as createWifiDevice step 6
     { const p = this._waitForAck(0x0103, 5000); this.socket.write(familyFrame(0x64, Buffer.alloc(0))); await p; }
     this.options.dlog?.(`DELETE: save ACK ok, refreshing catalog`);
-    await this.refreshCatalog();
+    this.devices.delete(id);
+    await this.refreshCatalogSoft();
     const stillPresent = this.devices.has(id);
     this.homey.log(`WiFi DELETE done: id=${id} stillInCatalog=${stillPresent}`);
     this.options.dlog?.(`DELETE done: id=${id} stillInCatalog=${stillPresent}`);
